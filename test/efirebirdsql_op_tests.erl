@@ -56,6 +56,11 @@ op_create_blob2_test() ->
     ?assertEqual("00000039" "00000000" "00000005" "00000000" "00000000",
                  efirebirdsql_srp:to_hex(efirebirdsql_op:op_create_blob2(5))).
 
+op_get_segment_test() ->
+    %% op code 36, blob handle, buffer length (32000), empty segment
+    ?assertEqual("00000024" "00000007" "00007D00" "00000000",
+                 efirebirdsql_srp:to_hex(efirebirdsql_op:op_get_segment(7))).
+
 op_put_segment_test() ->
     %% op code 37, blob handle, segment length, then the segment as XDR bytes
     ?assertEqual("00000025" "00000007" "00000005" "00000005" "6162636465" "000000",
