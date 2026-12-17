@@ -458,6 +458,33 @@ float_param_test() ->
     ok = efirebirdsql:commit(C),
     ok = efirebirdsql:close(C).
 
+%% A blob is read in op_get_segment calls of up to 32000 bytes, and each segment in the
+%% response carries a 2 byte length. These sizes fall before, on and after that limit.
+blob_read_sizes_test() ->
+    DbName = tmp_dbname(),
+    C = create_test_db(DbName),
+    ok = efirebirdsql:execute(C, <<"CREATE TABLE blob_read (id INTEGER NOT NULL, b BLOB SUB_TYPE 0)">>),
+    Pattern = binary:copy(list_to_binary(lists:seq(0, 250)), 1100),
+    Sizes = [1, 1022, 1023, 1024, 31997, 31998, 31999, 32000, 32001, 60000,
+             65536, 96000, 262144],
+    lists:foreach(fun(Size) ->
+        ok = efirebirdsql:execute(C, <<"insert into blob_read (id, b) values (?, ?)">>,
+            [Size, binary:part(Pattern, 0, Size)])
+    end, Sizes),
+    lists:foreach(fun(Size) ->
+        ok = efirebirdsql:execute(C, <<"select b from blob_read where id = ?">>, [Size]),
+        ?assertEqual({ok, [{<<"B">>, binary:part(Pattern, 0, Size)}]}, efirebirdsql:fetchone(C))
+    end, Sizes),
+    %% a blob stored as many short segments: several of them travel in one response
+    ok = efirebirdsql:execute(C, <<"
+        select list(trim(rdb$relation_name), ';') as b,
+               sum(char_length(trim(rdb$relation_name)) + 1) - 1 as n
+        from rdb$relations">>),
+    {ok, [{<<"B">>, Names}, {<<"N">>, N}]} = efirebirdsql:fetchone(C),
+    ?assertEqual(N, byte_size(Names)),
+    ok = efirebirdsql:commit(C),
+    ok = efirebirdsql:close(C).
+
 %% A binary parameter longer than 65535 bytes does not fit in blr_text, whose
 %% length has 2 bytes: it used to crash in efirebirdsql_conv:byte2/1 with
 %% case_clause before reaching the server. It is now uploaded as a blob.
