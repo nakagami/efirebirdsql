@@ -23,8 +23,9 @@
     auth_data :: string() | undefined,
     auth_plugin :: string(),
     wire_crypt :: boolean(),
-    read_state,     % RC4 crypto stream state
-    write_state,    % RC4 crypto stream state
+    wire_crypt_version = 0 :: non_neg_integer(),
+    read_state,     % wire crypto stream state
+    write_state,    % wire crypto stream state
     db_handle,
     trans_handle,
     accept_version,
