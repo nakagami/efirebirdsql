@@ -66,6 +66,48 @@ op_put_segment_test() ->
     ?assertEqual("00000025" "00000007" "00000005" "00000005" "6162636465" "000000",
                  efirebirdsql_srp:to_hex(efirebirdsql_op:op_put_segment(7, <<"abcde">>))).
 
+op_connect_advertises_wire_crypt_version_test() ->
+    Enabled = efirebirdsql_op:op_connect(
+        "localhost", "user", 1, "Srp256", true, "database"),
+    Disabled = efirebirdsql_op:op_connect(
+        "localhost", "user", 1, "Srp256", false, "database"),
+    VersionParam = <<12, 4, 2, 0, 0, 0>>,
+    ?assertNotEqual(nomatch, binary:match(Enabled, VersionParam)),
+    ?assertEqual(nomatch, binary:match(Disabled, VersionParam)).
+
+parse_wire_crypt_dual_key_version_test() ->
+    Data = <<0, 9, "Symmetric", 1, 8, "ChaCha64",
+             3, 17, "ChaCha64", 0, "nonce123",
+             4, 4, 2, 0, 0, 0>>,
+    ?assertEqual({"ChaCha64", "nonce123", 2},
+                 efirebirdsql_op:parse_wire_crypt(Data)).
+
+parse_wire_crypt_legacy_dual_key_flag_test() ->
+    Data = <<0, 9, "Symmetric", 1, 4, "Arc4", 4, 4, 1, 0, 0, 0>>,
+    ?assertEqual({"Arc4", nil, 2},
+                 efirebirdsql_op:parse_wire_crypt(Data)).
+
+parse_wire_crypt_shared_key_fallback_test() ->
+    Data = <<0, 9, "Symmetric", 1, 4, "Arc4">>,
+    ?assertEqual({"Arc4", nil, 1},
+                 efirebirdsql_op:parse_wire_crypt(Data)),
+    SessionKey = list_to_binary(lists:seq(0, 15)),
+    ?assertEqual({SessionKey, SessionKey},
+                 efirebirdsql_op:derive_wire_crypt_keys(SessionKey, false)).
+
+derive_wire_crypt_keys_test() ->
+    SessionKey = list_to_binary(lists:seq(0, 15)),
+    {ReadKey, WriteKey} =
+        efirebirdsql_op:derive_wire_crypt_keys(SessionKey, true),
+    ?assertEqual(
+        "A8A3A36E6502D6298E9F10873DFF0145"
+        "1F55C07F50F964D5B81C2DDE4909D1BF",
+        efirebirdsql_srp:to_hex(ReadKey)),
+    ?assertEqual(
+        "436507C240A7D4BC9CC2108BBD1D5AB2"
+        "E1E915405E182ABAB8AA2629F964E296",
+        efirebirdsql_srp:to_hex(WriteKey)).
+
 process_dpb_test() ->
     %% nil/nil (the default): nothing is added, so the attach DPB is unchanged.
     ?assertEqual([], efirebirdsql_op:process_dpb(nil, nil)),

@@ -13,7 +13,7 @@
     op_open_blob/2, op_get_segment/1, op_create_blob2/1, op_put_segment/2, create_blob/2,
     convert_row/3, get_response/1, get_response/2, get_connect_response/1, get_fetch_response/2,
     get_sql_response/2, get_prepare_statement_response/2,
-    process_dpb/2]).
+    process_dpb/2, parse_wire_crypt/1, derive_wire_crypt_keys/2]).
 
 -include("efirebirdsql.hrl").
 
@@ -65,6 +65,11 @@ pack_specific_data_cnct_param(Acc, Idx, K, V) ->
 pack_specific_data_cnct_param(K, V) ->
     pack_specific_data_cnct_param([], 0, K, V).
 
+wire_crypt_version_param(true) ->
+    pack_cnct_param(12, [2, 0, 0, 0]);     %% CNCT_wirecrypt_version
+wire_crypt_version_param(false) ->
+    [].
+
 -spec uid(string(), string(), integer(), string(), boolean()) -> list().
 uid(Host, User, SpecificData, AuthPlugin, WireCrypt) ->
     Data = lists:flatten([
@@ -76,6 +81,7 @@ uid(Host, User, SpecificData, AuthPlugin, WireCrypt) ->
         pack_cnct_param(11,
             [if WireCrypt=:=true -> 1; WireCrypt =/= true -> 0 end, 0, 0, 0]
         ),  %% CNCT_client_crypt
+        wire_crypt_version_param(WireCrypt),
         pack_cnct_param(1, User),                   %% CNCT_user
         pack_cnct_param(4, Host),                       %% CNCT_host
         pack_cnct_param(6, "")                          %% CNCT_user_verification
@@ -688,39 +694,88 @@ is_nonce_prefix(_, _) -> false.
 find_nonce(Prefix, NonceList) ->
     case lists:dropwhile(fun(List) -> not is_nonce_prefix(Prefix, List) end, NonceList) of
         [] -> nil;
-        [Match | _] -> lists:sublist(Match, 8, 12)
+        [Match | _] -> lists:nthtail(length(Prefix), Match)
     end.
 
-guess_wire_crypt(Buf) ->
+truncate_nonce(nil, _Length) ->
+    nil;
+truncate_nonce(Nonce, Length) ->
+    lists:sublist(Nonce, Length).
+
+wire_crypt_version([], Version) ->
+    Version;
+wire_crypt_version([K, Len | Rest], Version) ->
+    {Value, Tail} = lists:split(Len, Rest),
+    NewVersion = case K of
+        4 ->
+            Parsed = binary:decode_unsigned(list_to_binary(lists:reverse(Value))),
+            case Parsed of
+                1 -> 2;
+                _ -> Parsed
+            end;
+        _ ->
+            Version
+    end,
+    wire_crypt_version(Tail, NewVersion).
+
+parse_wire_crypt(Buf) ->
     AvailablePlugins = plugin_names(binary_to_list(Buf)),
     PluginNonceList = plugin_nonce_list(binary_to_list(Buf)),
+    Version = wire_crypt_version(binary_to_list(Buf), 1),
+    HasChaCha64Plugin = lists:member("ChaCha64", AvailablePlugins),
     HasChaChaPlugin = lists:member("ChaCha", AvailablePlugins),
     HasArc4Plugin = lists:member("Arc4", AvailablePlugins),
     if
+        HasChaCha64Plugin =:= true ->
+            {"ChaCha64", find_nonce("ChaCha64" ++ [0], PluginNonceList), Version};
         HasChaChaPlugin =:= true ->
-            {"ChaCha", find_nonce(string:concat("ChaCha", [0]), PluginNonceList)};
+            {"ChaCha",
+             truncate_nonce(find_nonce("ChaCha" ++ [0], PluginNonceList), 12),
+             Version};
         HasArc4Plugin =:= true ->
-            {"Arc4", nil};
+            {"Arc4", nil, Version};
         true ->
-            {nil, nil}
+            {nil, nil, Version}
     end.
 
+derive_wire_crypt_keys(SessionKey, false) ->
+    {SessionKey, SessionKey};
+derive_wire_crypt_keys(SessionKey, true) ->
+    {crypto:hash(sha256, <<"ClientDirection", SessionKey/binary>>),
+     crypto:hash(sha256, <<"ServerDirection", SessionKey/binary>>)}.
 
 %% wire encryption
 
-wire_crypt(Conn, EncryptPlugin, SessionKey, IV) ->
+wire_crypt(Conn, EncryptPlugin, SessionKey, IV, WireCryptVersion) ->
     efirebirdsql_socket:send(Conn, op_crypt(EncryptPlugin)),
+    {ReadKey, WriteKey} = derive_wire_crypt_keys(
+        SessionKey, WireCryptVersion >= 2),
     C2 = case EncryptPlugin of
         "Arc4" ->
         Conn#conn{
-            read_state=crypto:crypto_init(rc4, SessionKey, false),
-            write_state=crypto:crypto_init(rc4, SessionKey, true)
+            wire_crypt_version=WireCryptVersion,
+            read_state=crypto:crypto_init(rc4, ReadKey, false),
+            write_state=crypto:crypto_init(rc4, WriteKey, true)
         };
         "ChaCha" ->
-        Key = crypto:hash(sha256, SessionKey),
         Conn#conn{
-            read_state=crypto:crypto_init(chacha20, Key, string:concat([0, 0, 0, 0], IV), false),
-            write_state=crypto:crypto_init(chacha20, Key, string:concat([0, 0, 0, 0], IV), true)
+            wire_crypt_version=WireCryptVersion,
+            read_state=crypto:crypto_init(
+                chacha20, crypto:hash(sha256, ReadKey),
+                [0, 0, 0, 0] ++ IV, false),
+            write_state=crypto:crypto_init(
+                chacha20, crypto:hash(sha256, WriteKey),
+                [0, 0, 0, 0] ++ IV, true)
+        };
+        "ChaCha64" ->
+        Conn#conn{
+            wire_crypt_version=WireCryptVersion,
+            read_state=crypto:crypto_init(
+                chacha20, crypto:hash(sha256, ReadKey),
+                [0, 0, 0, 0, 0, 0, 0, 0] ++ IV, false),
+            write_state=crypto:crypto_init(
+                chacha20, crypto:hash(sha256, WriteKey),
+                [0, 0, 0, 0, 0, 0, 0, 0] ++ IV, true)
         }
     end,
     case get_response(C2) of
@@ -878,10 +933,13 @@ continue_authentication(C2, SessionKey) ->
         op_cont_auth(C2#conn.auth_data, C2#conn.auth_plugin, C2#conn.auth_plugin, "")),
     case recv_proof_response(C2) of
     {op_response, _, Buf} ->
-        {EncryptPlugin, IV} = guess_wire_crypt(Buf),
-        case (EncryptPlugin =/= nil) and (C2#conn.wire_crypt =:= true) and (SessionKey =/= nil) of
-        true -> wire_crypt(C2, EncryptPlugin, SessionKey, IV);
-        false -> {ok, C2}
+        {EncryptPlugin, IV, WireCryptVersion} = parse_wire_crypt(Buf),
+        NegotiatedVersion = erlang:min(WireCryptVersion, 2),
+        C3 = C2#conn{wire_crypt_version=NegotiatedVersion},
+        case (EncryptPlugin =/= nil) and (C3#conn.wire_crypt =:= true) and (SessionKey =/= nil) of
+        true -> wire_crypt(
+            C3, EncryptPlugin, SessionKey, IV, NegotiatedVersion);
+        false -> {ok, C3}
         end;
     {error, ErrNo, Msg} ->
         {error, ErrNo, Msg, C2};
